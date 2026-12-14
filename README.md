@@ -406,3 +406,5 @@ Pull requests are welcome!
 OTP/MFA login is now fully supported. The main area that could use help is **refactoring and cleanup** — improving code structure and formatting without breaking existing functionality.
 
 ---
+run python browser_login.py once
+then python main.py

@@ -31,3 +31,5 @@ dist/
 # Coverage (optional)
 .coverage
 htmlcov/
+# Persistent Chrome profile (holds live login session)
+.chrome_profile/

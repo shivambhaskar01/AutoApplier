@@ -1,4 +1,5 @@
 import logging
+import os
 import random
 import time
 import functools
@@ -8,7 +9,7 @@ from src.config.constants import *
 from src.exceptions.exceptions import *
 from src.models.models import *
 # from src.utils.extractors import extract_form_key2, extract_all_js_urls, extract_module_version
-from src.utils.extractors import extract_form_key2, extract_all_js_urls
+from src.utils.extractors import extract_form_key2, extract_all_js_urls, lazy_chunk_url
 from src.utils.formkey import candidate_mnj_urls
 
 import requests
@@ -100,6 +101,11 @@ OTP_HEADERS = {
 # Client
 # ---------------------------------------------------------------------------
 
+# formKey sent by Naukri's own resume uploader (observed on the profile page,
+# Dec 2026). Only used when it cannot be extracted from the site's JS.
+KNOWN_FORM_KEY = "F51f8e7e54e205"
+
+
 class NaukriLoginClient:
 
     def __init__(self, username, password):
@@ -154,10 +160,69 @@ class NaukriLoginClient:
 
         return self.naukri_session
 
+    def login_with_cookies(self, nauk_at, nauk_rt=None):
+        """
+        Authenticate by reusing cookies from a browser session that has
+        already passed login/captcha. No call is made to LOGIN_URL.
+
+        Values come from the caller (main.py reads them from .env).
+        Raises NaukriAuthError if the token is missing/expired or rejected.
+        """
+        import base64
+        import json
+
+        nauk_at = (nauk_at or "").strip()
+        nauk_rt = (nauk_rt or "").strip()
+        if not nauk_at:
+            raise NaukriAuthError("NAUKRI_NAUK_AT is empty, update it in .env")
+
+        # Access token is a JWT; check expiry locally for a clear message.
+        try:
+            payload = nauk_at.split(".")[1]
+            payload += "=" * (-len(payload) % 4)
+            exp = json.loads(base64.urlsafe_b64decode(payload)).get("exp")
+            if exp and exp < time.time():
+                raise NaukriAuthError(
+                    "nauk_at has expired. Copy fresh nauk_at/nauk_rt from "
+                    "Chrome into .env"
+                )
+        except NaukriAuthError:
+            raise
+        except Exception:
+            logger.warning("Could not decode nauk_at expiry, continuing")
+
+        cookies = {"nauk_at": nauk_at}
+        if nauk_rt:
+            cookies["nauk_rt"] = nauk_rt
+        for name, value in cookies.items():
+            if hasattr(self.session, "set_cookie"):      # httpcloak
+                self.session.set_cookie(name, value, domain=".naukri.com")
+            else:                                        # curl_cffi
+                self.session.cookies.set(name, value, domain=".naukri.com")
+
+        self.naukri_session = NaukriSession(nauk_at, self.session.cookies)
+
+        # Verify the session is accepted before the job runs.
+        res = self.session.get(
+            DASHBOARD_URL, headers=self._build_headers(auth=True)
+        )
+        if res.status_code in (401, 403):
+            self.naukri_session = None
+            raise NaukriAuthError(
+                f"Cookies rejected ({res.status_code}). Update nauk_at/nauk_rt in .env"
+            )
+
+        try:
+            self.cache["form_key"] = self.get_form_key2()
+        except Exception:
+            pass
+
+        return self.naukri_session
+
     # ------------------------------------------------------------------
     # form_key helpers
     # ------------------------------------------------------------------
- 
+
 
 
 
@@ -415,6 +480,29 @@ class NaukriLoginClient:
                 )
 
         # ------------------------------------------------------------
+        # 1b. Next.js profile page: the resume uploader (and its formKey)
+        #     lives in the lazily loaded "ResumePreview" chunk. Find it
+        #     through the webpack runtime referenced by the page.
+        # ------------------------------------------------------------
+        for js_url in js_urls:
+            if "/webpack-" not in js_url:
+                continue
+            if js_url.startswith("//"):
+                js_url = "https:" + js_url
+            try:
+                runtime = self._fetch_js(js_url).text
+                chunk_url = lazy_chunk_url(runtime, js_url, "ResumePreview")
+                logger.debug("get_form_key2: ResumePreview chunk=%s", chunk_url)
+                if not chunk_url:
+                    continue
+                key = extract_form_key2(self._fetch_js(chunk_url).text)
+                if key:
+                    self.cache["form_key"] = key
+                    return key
+            except Exception as e:
+                logger.debug("get_form_key2: lazy chunk lookup failed: %s", e)
+
+        # ------------------------------------------------------------
         # 2. Naukri may no longer expose the MNJ bundle in HTML.
         #    Discover its version from the app bundle if available,
         #    then try known fallback versions.
@@ -458,7 +546,18 @@ class NaukriLoginClient:
                 e,
             )
 
-        raise NaukriParseError("formKey2 not found")
+        # ------------------------------------------------------------
+        # 3. Last resort. The key is a static constant in Naukri's
+        #    frontend. Override with NAUKRI_FORM_KEY if it ever changes.
+        # ------------------------------------------------------------
+        key = os.getenv("NAUKRI_FORM_KEY") or KNOWN_FORM_KEY
+        logger.warning(
+            "get_form_key2: could not extract formKey from the site, "
+            "using configured/known value"
+        )
+        self.cache["form_key"] = key
+        return key
+
     # ------------------------------------------------------------------
     # Profile ID
     # ------------------------------------------------------------------

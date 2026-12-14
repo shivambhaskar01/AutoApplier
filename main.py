@@ -90,6 +90,7 @@
 #     # Prefer search results for apply; fall back to recommended if search empty.
 #     jobs = combined or jobs
 
+
 #     if not jobs:
 #         print(f"{Fore.YELLOW}  No jobs found.{Style.RESET_ALL}")
 #     else:
@@ -172,6 +173,7 @@ from src.client.hirist_client import (
 )
 from src.client.job_client import NaukriJobClient
 from src.client.naukri_client import NaukriLoginClient
+from src.utils.browser_session import get_tokens
 
 
 # =============================================================================
@@ -181,7 +183,7 @@ from src.client.naukri_client import NaukriLoginClient
 load_dotenv()
 init(autoreset=True)
 
-RESUME_FILE = "ShivamCV.pdf"
+RESUME_FILE = "Shivam_Bhaskar_Resume.pdf"
 
 # Maximum number of successful applications per run.
 MAX_APPLICATIONS = 30
@@ -197,7 +199,7 @@ MIN_EXPERIENCE = 8
 #   Known salary below 50 LPA -> skip
 #   Salary not disclosed       -> keep
 #   Salary 50+ LPA             -> keep
-TARGET_SALARY_LPA = 50
+TARGET_SALARY_LPA = 55
 
 # Company size target.
 # IMPORTANT:
@@ -282,6 +284,7 @@ EXCLUDED_COMPANY_PATTERNS = [
     r"\bwipro\b",
     r"\bhcltech\b",
     r"\bhcl technologies\b",
+    r"\bepam\b",
 ]
 
 
@@ -871,7 +874,24 @@ if __name__ == "__main__":
         password,
     )
 
-    client.login()
+    # Primary: persistent Chrome profile (run browser_login.py once).
+    # Fallback 1: NAUKRI_NAUK_AT / NAUKRI_NAUK_RT in .env.
+    # Fallback 2: plain API login (may hit the captcha).
+    try:
+        nauk_at, nauk_rt = get_tokens()
+    except Exception as e:
+        print(
+            f"{Fore.YELLOW}"
+            f"Chrome profile session unavailable: {e}"
+            f"{Style.RESET_ALL}"
+        )
+        nauk_at = os.getenv("NAUKRI_NAUK_AT")
+        nauk_rt = os.getenv("NAUKRI_NAUK_RT")
+
+    if nauk_at:
+        client.login_with_cookies(nauk_at, nauk_rt)
+    else:
+        client.login()
 
     hirist = HiristClient(
         username,
